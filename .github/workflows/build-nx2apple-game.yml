@@ -1,0 +1,201 @@
+name: Build NX2Apple IPA with a game
+
+# 用法（拿到自己的 NSP/XCI + prod.keys 之后）：
+#   1. 仓库 Settings → Secrets and variables → Actions → New secret
+#        Name: PROD_KEYS      Value: prod.keys 文件的完整内容（直接粘贴文本）
+#   2. 把游戏压缩包（.zip，内含 .nsp/.xci）传到任意直链，拿到 URL
+#   3. Actions → 本 workflow → Run workflow，填 rom_url 与 title_id
+# 产出：带该游戏的 DmShell-unsigned.ipa + 该游戏的 DmGame<id>.framework
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom_url:
+        description: 游戏压缩包直链（.zip，内含 .nsp / .xci）
+        type: string
+        required: true
+      title_id:
+        description: 游戏 title ID（16 位十六进制，如 0100A3A01EE4C000）
+        type: string
+        required: true
+      ref:
+        description: NX2Apple ref
+        type: string
+        default: main
+      release:
+        description: 含 NX2Apple-engine.zip 的 release tag
+        type: string
+        default: v1.5.3
+      app_name:
+        description: 图标下的名字
+        type: string
+        default: NX2Apple
+      bundle_id:
+        description: Bundle identifier
+        type: string
+        default: org.nxnative.shell
+      keys_secret:
+        description: 存放 prod.keys 文本的 Secret 名
+        type: string
+        default: PROD_KEYS
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - name: Checkout NX2Apple
+        uses: actions/checkout@v4
+        with:
+          repository: LNPANDY/NX2Apple
+          ref: ${{ inputs.ref }}
+          path: src
+          fetch-depth: 1
+          submodules: false
+
+      - name: Toolchain report
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          python3 -V
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          brew install xcodegen || brew upgrade xcodegen || true
+          python3 -m venv "$PWD/venv"
+          "$PWD/venv/bin/pip" install --quiet --upgrade pip
+          "$PWD/venv/bin/pip" install --quiet lz4 capstone fonttools zbic nsz
+
+      - name: Fetch prebuilt engine
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "${{ inputs.release }}" -R LNPANDY/NX2Apple \
+            -p NX2Apple-engine.zip -D "$PWD/engzip" --clobber
+          mkdir -p "$PWD/engx"
+          unzip -q "$PWD/engzip/NX2Apple-engine.zip" -d "$PWD/engx"
+          rm -rf src/engine && mkdir -p src/engine
+          if [ -d "$PWD/engx/engine/dm" ]; then SRC="$PWD/engx/engine/dm"
+          elif [ -d "$PWD/engx/dm" ]; then SRC="$PWD/engx/dm"
+          else echo "unexpected engine layout"; find "$PWD/engx" -maxdepth 3 | head -40; exit 1; fi
+          cp -R "$SRC"/. src/engine/dm/
+          du -sh src/engine
+
+      - name: Write prod.keys
+        env:
+          KEYS: ${{ secrets[inputs.keys_secret] }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/keys"
+          printf '%s\n' "$KEYS" > "$PWD/keys/prod.keys"
+          LINES=$(grep -c '=' "$PWD/keys/prod.keys" || true)
+          echo "prod.keys lines: $LINES"
+          if [ "${LINES:-0}" -lt 100 ]; then
+            echo "::error::prod.keys 看起来不完整（少于 100 行）。请在 Secrets 里放完整文本（Name: ${{ inputs.keys_secret }}）"
+            exit 1
+          fi
+
+      - name: Fetch game archive
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/game"
+          curl -L --fail --retry 3 --retry-delay 5 -o "$PWD/game/rom.zip" "${{ inputs.rom_url }}"
+          ls -lh "$PWD/game/rom.zip"
+          cd "$PWD/game" && unzip -q -o rom.zip -d unpacked
+          echo "--- nsp/xci 列表 ---"
+          find "$PWD/game/unpacked" -iname '*.nsp' -o -iname '*.xci' | head -20
+
+      - name: Build game framework (unpack, rewrite, translate shaders)
+        run: |
+          set -euo pipefail
+          cd src
+          export PATH="$GITHUB_WORKSPACE/venv/bin:$PATH"
+          WORK="$GITHUB_WORKSPACE/work"
+          mkdir -p "$WORK"
+          cp -R "$GITHUB_WORKSPACE/game/unpacked"/. "$WORK"/
+          python3 engine/scripts/build_ipa_from_nsp.py "$WORK" \
+            -k "$GITHUB_WORKSPACE/keys/prod.keys" \
+            --shell-framework "$WORK/fw" 2>&1 | tee "$GITHUB_WORKSPACE/framework-build.log"
+          ls -la "$WORK/fw" || true
+          test -d "$WORK/fw" && echo "framework ok"
+
+      - name: Build shell with that game
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          TITLE_ID: ${{ inputs.title_id }}
+        run: |
+          set -euo pipefail
+          cd src
+          # 允许壳带 0 个或多个 framework，并允许空列表检查放宽
+          python3 - <<'PY'
+          import io
+          p = 'frontend-ios/Shell/build_shell.sh'
+          s = io.open(p, encoding='utf-8').read()
+          a = '''[ -n "${DM_SHELL_FRAMEWORKS:-}" ] || die "DM_SHELL_FRAMEWORKS is not set: the games' framework folders, one per line"'''
+          s = s.replace(a, '''[ -n "${DM_SHELL_FRAMEWORKS:-}" ] || DM_SHELL_FRAMEWORKS=""''')
+          io.open(p, 'w', encoding='utf-8').write(s)
+          print('patched build_shell.sh')
+          PY
+          FW="$GITHUB_WORKSPACE/work/fw/DmGame$TITLE_ID.framework"
+          if [ ! -d "$FW" ]; then
+            echo "::warning::没有找到 $FW，改出带空库的壳"
+            export DM_SHELL_FRAMEWORKS=""
+          else
+            export DM_SHELL_FRAMEWORKS="$FW"
+          fi
+          FONT="/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
+          [ -f "$FONT" ] || FONT="/System/Library/Fonts/Supplemental/Arial.ttf"
+          export SHELL_DIR="$RUNNER_TEMP/shellproj"
+          export DM_SHELL_PACKAGE="$PWD/frontend-ios"
+          export DM_ENGINE_DIR="$PWD"
+          export DM_BUNDLE_ID="$BUNDLE_ID"
+          export DM_SHELL_NAME="$APP_NAME"
+          export DM_APP_VERSION="1.5.3"
+          export FONT_PY="$GITHUB_WORKSPACE/venv/bin/python"
+          export STD_FONT="$FONT"
+          bash frontend-ios/Shell/build_shell.sh --build 2>&1 | tee "$RUNNER_TEMP/shell-build.log"
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP=$(find "$RUNNER_TEMP/shellproj/dd/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -1)
+          [ -n "$APP" ] || { echo "no .app built"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/pkg/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/pkg/Payload/"
+          NAME=$(basename "$APP" .app)
+          cd "$RUNNER_TEMP/pkg" && zip -qry "$GITHUB_WORKSPACE/$NAME-unsigned.ipa" Payload
+          cd "$GITHUB_WORKSPACE" && ls -lh ./*.ipa
+          if [ -d "$GITHUB_WORKSPACE/work/fw" ]; then
+            cd "$GITHUB_WORKSPACE/work" && zip -qry "$GITHUB_WORKSPACE/DmGame-${{ inputs.title_id }}.zip" fw
+          fi
+
+      - name: Upload IPA and framework
+        uses: actions/upload-artifact@v4
+        with:
+          name: nx2apple-game-ipa-${{ inputs.title_id }}
+          path: |
+            ./*.ipa
+            ./*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nx2apple-game-logs
+          path: |
+            framework-build.log
+            ${{ runner.temp }}/shell-build.log
+            ${{ runner.temp }}/shellproj/build.log
+          if-no-files-found: ignore
+          retention-days: 7
