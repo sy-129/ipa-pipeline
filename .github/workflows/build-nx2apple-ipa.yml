@@ -104,9 +104,10 @@ jobs:
           io.open(p, 'w', encoding='utf-8').write(s)
           print('patched build_shell.sh')
           PY
-          FONT=/System/Library/Fonts/Supplemental/Arial Unicode.ttf
-          [ -f "$FONT" ] || FONT=/System/Library/Fonts/Supplemental/Arial.ttf
-          [ -f "$FONT" ] || FONT=/System/Library/Fonts/Supplemental/Verdana.ttf
+          FONT="/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
+          [ -f "$FONT" ] || FONT="/System/Library/Fonts/Supplemental/Arial.ttf"
+          [ -f "$FONT" ] || FONT="/System/Library/Fonts/Supplemental/Verdana.ttf"
+          if [ ! -f "$FONT" ]; then FONT=$(find /System/Library/Fonts -name '*.ttf' | head -1); fi
           [ -f "$FONT" ] || { echo "no TTF found for STD_FONT"; ls /System/Library/Fonts/Supplemental | head -30; exit 1; }
           echo "STD_FONT=$FONT"
           export SHELL_DIR="$RUNNER_TEMP/shellproj"
